@@ -1,7 +1,7 @@
 // Font provisioning for an opened document: the host's named families, then the
 // script fallbacks its code points need. Moved out of `main.js` unchanged
 // (docs/177); it reaches the rest of the editor only through the context `ed`.
-import { NAMED_WEB_FONT_FACES, SCRIPT_FALLBACK_FONTS, fallbackKeysFor, fetchSharedFontBytes, packFontBytes } from "./web_fonts.mjs";
+import { NAMED_WEB_FONT_FACES, SCRIPT_FALLBACK_FONTS, fallbackKeysFor, fetchSharedFontBytes, isAvailable, packFontBytes } from "./web_fonts.mjs";
 
 /** Installs this domain on the editor context `ed` (docs/177) and returns what the rest
  *  of the editor calls. Runs once, from `main.js`, at the point this code used to sit. */
@@ -25,7 +25,7 @@ export function createFonts(ed) {
     }
     // The WASM shaper now holds the authoritative copy of these faces, so release
     // the JS byte cache (~9 MB) rather than double-holding it for the tab's life.
-    // A subsequent document re-fetches + re-registers from the CDN as usual.
+    // A subsequent document re-fetches + re-registers from our own origin as usual.
     for (const face of NAMED_WEB_FONT_FACES) ed.fontCache.delete(face.url);
     for (const [index, result] of named.entries()) {
       if (result.status === "rejected") {
@@ -44,14 +44,24 @@ export function createFonts(ed) {
    *  hasn't got yet (`doc.missingCoverage()` → buckets), skipping ones already
    *  provisioned. Used both on open and after an edit that introduces new glyphs
    *  (e.g. a checklist's `☐`/`☒` markers), so newly-added symbols render instead of
-   *  tofu. Returns the keys that failed to load. */
+   *  tofu. Returns the keys that failed to load.
+   *
+   *  An OPTIONAL face the deployment has not provisioned (`isAvailable` is false —
+   *  CJK and colour emoji by default) is skipped silently: no request, no warning,
+   *  no status message, and it is NOT marked as loading or provisioned, so a host
+   *  that declares it later gets it from the next open or edit. Its characters may
+   *  draw as ▯, which is the accepted price of never reaching a third party. A face
+   *  that IS available and then fails to download or verify is still reported. */
   async function provisionMissingFallbacks(label, target = ed.doc, state = ed.fontState) {
     const warnings = [];
     if (!target || state.retired) return warnings;
     const { provisionedFallbackKeys, inFlightFallbackKeys } = state;
     const missing = target.missingCoverage();
     const keys = fallbackKeysFor(missing).filter(
-      (key) => !provisionedFallbackKeys.has(key) && !inFlightFallbackKeys.has(key),
+      (key) =>
+        !provisionedFallbackKeys.has(key) &&
+        !inFlightFallbackKeys.has(key) &&
+        isAvailable(SCRIPT_FALLBACK_FONTS[key]),
     );
     if (keys.length === 0) return warnings;
     for (const key of keys) inFlightFallbackKeys.add(key);

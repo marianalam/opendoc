@@ -1,6 +1,6 @@
-// CJK in a document asks for a covering face from somewhere it is actually
-// served from, prefers our own origin whenever we have it, and says so when it
-// cannot get one at all.
+// CJK in a document asks for a covering face only when the deployment declares
+// it, only from our own origin, and says so when that declared face cannot be
+// loaded. An undeclared face is skipped silently.
 //
 // `109` HF-176: more than half the text of two corpus documents rendered as
 // notdef boxes. Two separate things had to be true for that, and this file and
@@ -10,21 +10,21 @@
 //     `casual-doc-layout/tests/cjk_coverage.rs` (the resolved face's own `cmap`
 //     maps each scalar) and `casual-doc-render/tests/cjk_paint.rs` (the raster
 //     differs from the notdef box's). Those are deterministic and offline.
-//   * **Does the browser ask for that face, from us, when a document needs
-//     it?** That is this file. A unit test over `fontKeyForCodePoint` would
+//   * **Does the browser ask for that face, from us, when a document needs it
+//     and the deployment has it?** That is this file. A unit test over `fontKeyForCodePoint` would
 //     still pass if the fetch/register path never ran — the same reasoning
 //     `emoji-rendering.spec.mjs` records for the emoji bucket.
 //
 // The assertions here are deliberately about the REQUEST and the REFUSAL, not
 // about painted CJK pixels. Loading a real CJK face in a browser test would mean
-// a ~16.4 MB download, and the mirrored faces are not committed, so a spec that
+// a ~16.4 MB download, and the optional faces are not committed, so a spec that
 // waited for glyphs would either need the network in CI or would silently assert
 // nothing when the fetch failed. The painted-pixel guarantee is proved by the
 // Rust guards instead, where it can be deterministic.
 import { test, expect, gotoEditor, clickIntoFirstPage } from "./fixtures.mjs";
 
 /** Our own origin's script-font directory — where every COMMITTED document font
- *  comes from, and every mirrored one too on a deployment that has declared them
+ *  comes from, and every optional one too on a deployment that has declared them
  *  provisioned. Matching the path rather than a full URL keeps this correct for
  *  whatever host:port the test server is on. */
 const OUR_ORIGIN_FONTS = /\/assets\/fonts\/script\//;
@@ -39,9 +39,8 @@ const OUR_ORIGIN_FONTS = /\/assets\/fonts\/script\//;
  */
 const CJK_ROUTE = "**/assets/fonts/script/NotoSansCJK*";
 
-/** The third-party CDN every document font used to come from, and which the
- *  four non-committed faces still fall back to until a deployment provisions
- *  them. No face this repository actually contains may reach it. */
+/** The third-party CDN every document font used to come from. The editor may
+ *  not reach it, or any other origin, for any face. */
 const THIRD_PARTY = /cdn\.jsdelivr\.net/;
 
 /** A CJK region face, by filename. Matching the file rather than a bucket key
@@ -49,96 +48,85 @@ const THIRD_PARTY = /cdn\.jsdelivr\.net/;
  *  `emoji-rendering.spec.mjs` records making twice with its own matcher. */
 const CJK_FACE = /NotoSansCJK(jp|kr|sc)-Regular\.otf$/;
 
-test("typing CJK asks for a CJK face, and never speculatively against our origin", async ({
+// No test in this file may reach another origin. Every such request is recorded,
+// aborted so that nothing leaves the machine, and fails the test that made it.
+let externalRequests;
+test.beforeEach(async ({ context, baseURL }) => {
+  const ours = new URL(baseURL).origin;
+  const external = (url) => /^https?:$/.test(url.protocol) && url.origin !== ours;
+  externalRequests = [];
+  context.on("request", (request) => {
+    if (external(new URL(request.url()))) externalRequests.push(request.url());
+  });
+  await context.route(external, (route) => route.abort());
+});
+test.afterEach(() => {
+  expect(externalRequests).toEqual([]);
+});
+
+test("an undeclared CJK face is never requested, and nothing is reported", async ({
   page,
+  consoleErrors,
 }) => {
   const requests = [];
+  const fontWarnings = [];
   page.on("request", (request) => requests.push(request.url()));
-
-  // Fail the CJK requests, so the test neither downloads 16.4 MB nor depends on
-  // the network, while the committed Latin faces still load and the editor still
-  // reaches its ready state. What is under test is which URL is asked for.
-  await page.route(CJK_ROUTE, (route) => route.abort());
-  await page.route("**/cdn.jsdelivr.net/**", (route) => route.abort());
+  page.on("console", (message) => {
+    if (message.type() === "warning" && message.text().startsWith("font ")) {
+      fontWarnings.push(message.text());
+    }
+  });
 
   await gotoEditor(page);
   await clickIntoFirstPage(page);
 
-  // The demo fixture carries no CJK, so nothing CJK should have been asked for:
-  // the bucket is coverage-driven and a Latin document must not pay for it.
+  // The Thai letter needs a COMMITTED face. Its request shows that the editor
+  // has run its coverage check for this edit, so the absence of a CJK request
+  // below is a decision and not a check that had not happened yet.
+  const thai = page.waitForResponse(/NotoSansThai-Regular\.ttf$/);
+  await page.keyboard.insertText("中文字ก");
+  await expect(page.locator("#a11yDocument")).toContainText("中文字ก");
+  expect((await thai).status()).toBe(200);
+
+  expect(requests.filter((url) => CJK_FACE.test(url))).toEqual([]);
+  await expect(page.locator("#status")).not.toContainText(/could not load/i);
+  expect(fontWarnings).toEqual([]);
+  expect(consoleErrors).toEqual([]);
+});
+
+test("a declared CJK face is asked of us once, and its failure is reported", async ({
+  page,
+  baseURL,
+}) => {
+  const requests = [];
+  page.on("request", (request) => requests.push(request.url()));
+
+  // What a deployment that has run `tools/provision-script-fonts.mjs` for this
+  // one face declares. The 404 is simulated: no font is downloaded.
+  await page.addInitScript(() => {
+    window.OPENDOC_PROVISIONED_FONTS = ["NotoSansCJKsc-Regular.otf"];
+  });
+  await page.route(CJK_ROUTE, (route) => route.fulfill({ status: 404 }));
+
+  await gotoEditor(page);
+  await clickIntoFirstPage(page);
+  // Coverage-driven: a Latin document must not pay for a declared face.
   expect(requests.filter((url) => CJK_FACE.test(url))).toEqual([]);
 
   await page.keyboard.insertText("中文字");
   await expect(page.locator("#a11yDocument")).toContainText("中文字");
 
-  await expect
-    .poll(() => requests.filter((url) => CJK_FACE.test(url)).length, {
-      timeout: 15_000,
-    })
-    .toBeGreaterThan(0);
-
-  // This checkout has not declared the CJK faces provisioned — the default, and
-  // what CI and a fresh clone are in — so the FIRST request goes to the pinned
-  // mirror. Asking our own origin first here would be a guaranteed 404: the file
-  // is not in the repository. A 404-then-fallback is what the first version of
-  // this work did, and it cost a console error per face on every unprovisioned
-  // deployment.
-  const cjk = requests.filter((url) => CJK_FACE.test(url));
-  expect(cjk[0]).toMatch(THIRD_PARTY);
-  expect(cjk[0]).toMatch(/@[0-9a-f]{40}\//); // commit-pinned, hash-verified
-});
-
-test("a deployment that provisioned the CJK faces asks only itself", async ({
-  page,
-}) => {
-  const requests = [];
-  page.on("request", (request) => requests.push(request.url()));
-
-  // What a deployment that has run `tools/provision-script-fonts.mjs` declares.
-  // `addInitScript` runs before the editor's module graph, which is the ordering
-  // the manifest documents for this global.
-  await page.addInitScript(() => {
-    window.OPENDOC_PROVISIONED_FONTS = true;
-  });
-  await page.route(CJK_ROUTE, (route) => route.abort());
-  await page.route("**/cdn.jsdelivr.net/**", (route) => route.abort());
-
-  await gotoEditor(page);
-  await clickIntoFirstPage(page);
-  await page.keyboard.insertText("中文字");
-  await expect(page.locator("#a11yDocument")).toContainText("中文字");
-
-  await expect
-    .poll(() => requests.filter((url) => CJK_FACE.test(url)).length, {
-      timeout: 15_000,
-    })
-    .toBeGreaterThan(0);
-
-  // This is the local-first guarantee, made reachable rather than aspirational:
-  // the face is asked of US first and the third party is not the first resort.
-  const cjk = requests.filter((url) => CJK_FACE.test(url));
-  expect(cjk[0]).toMatch(OUR_ORIGIN_FONTS);
-  expect(cjk[0]).not.toMatch(THIRD_PARTY);
-});
-
-test("a CJK face that cannot be fetched is reported, not silently drawn as boxes", async ({
-  page,
-}) => {
-  await page.route(CJK_ROUTE, (route) => route.abort());
-  await page.route("**/cdn.jsdelivr.net/**", (route) => route.abort());
-
-  await gotoEditor(page);
-  await clickIntoFirstPage(page);
-  await page.keyboard.insertText("中文字");
-
-  // Local-first means the editor keeps working with no network. It does not mean
-  // it may show the reader a row of boxes and say nothing: a refusal has to be
-  // able to say what it refused. The status line names the face and says what
-  // the reader will see instead.
+  // The status line says what could not be loaded and what the reader will see.
   await expect(page.locator("#status")).toContainText(/could not load/i, {
     timeout: 20_000,
   });
   await expect(page.locator("#status")).toContainText("▯");
+
+  // One request for three characters, to our own origin, with no second source.
+  // (A LATER edit may retry, so this is asserted before typing again.)
+  expect(requests.filter((url) => CJK_FACE.test(url))).toEqual([
+    new URL("/assets/fonts/script/NotoSansCJKsc-Regular.otf", baseURL).href,
+  ]);
 
   // And the editor is still usable — a font outage must not cost the document.
   await page.keyboard.insertText("Z");
@@ -172,8 +160,8 @@ test("a Latin-only document never asks for a script fallback face at all", async
 // The whole chain, for real, with no network and nothing mocked: a COMMITTED
 // face.
 //
-// Every test above fails the font request on purpose, so not one of them proves
-// that a face actually arrives, verifies, registers and repaints. Proving that
+// No CJK test above receives a real font, so none of them proves that a face
+// actually arrives, verifies, registers and repaints. Proving that
 // needs a face present on this origin in every environment, CI included, and a
 // committed one is exactly that. `ก` (U+0E01, THAI CHARACTER KO KAI) is covered
 // by no bundled face and routes to the committed `thai` bucket, so inserting
@@ -210,8 +198,9 @@ test("a committed face arrives from our own origin, verifies, and registers", as
     .toBeGreaterThan(0);
   expect(responses[0].url).toMatch(OUR_ORIGIN_FONTS);
   expect(responses[0].url).not.toMatch(THIRD_PARTY);
-  // 200, not a 404 that silently fell through to the mirror. A committed face
-  // has no mirror, so a 404 here would simply be tofu with no second chance.
+  // 200, not a 404. A committed face has no `upstream` address and the editor
+  // never falls back to one, so a 404 here would simply be tofu with no second
+  // chance.
   expect(responses[0].status).toBe(200);
 
   // Verification passed and registration succeeded. A SHA-256 mismatch or a

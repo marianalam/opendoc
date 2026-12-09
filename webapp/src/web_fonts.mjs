@@ -42,29 +42,26 @@
 // `local: true` means the file is committed to this repository and served from
 // our origin with no network third party involved at all — 20 of the 24 faces,
 // covering every script but CJK and colour emoji. `local: false` means the file
-// is too large to commit (`selfHostingBytes()` has the figures) and is fetched
-// from a pinned upstream `mirror` until a deployment provisions it locally with
-// `tools/provision-script-fonts.mjs` and declares it through
-// `OPENDOC_PROVISIONED_FONTS`.
+// is too large to commit (`selfHostingBytes()` has the figures). Such a face is
+// OPTIONAL: the editor asks for it from our own origin only, and only when the
+// deployment has provisioned it there with `tools/provision-script-fonts.mjs`
+// and declared it through `OPENDOC_PROVISIONED_FONTS` (see `isAvailable`).
+// Otherwise it is skipped and the characters it would have covered may draw as
+// ▯ — the accepted price of never reaching a third party.
 //
-// Either way the bytes are verified against `sha256` before they reach the
-// engine, so a mirror cannot substitute a different face and a truncated
-// download is refused rather than registered.
+// Each optional face also records an `upstream` URL. Only the provisioning tool
+// reads it; `fetchFontBytes` refuses it without making a request.
 //
-// A face is asked of our own origin whenever we actually have it, and of its
-// mirror otherwise — never speculatively. An earlier version of this module
-// asked our origin first for everything and fell back on failure, which reads
-// as the stronger rule and is not: on an unprovisioned checkout it cost one
-// failed request and one console error per mirrored face. See
-// `declaredProvisioned`.
+// The bytes of every face are verified against `sha256` before they reach the
+// engine, so a truncated or substituted download is refused, not registered.
 
 import { sha256Hex as digestHex } from "./web_crypto.mjs";
 
-/** Pinned upstream revisions. Used to build `mirror` URLs for the faces that
+/** Pinned upstream revisions. Used to build `upstream` URLs for the faces that
  *  are not committed, and kept here so the provisioning tool and the manifest
  *  cannot drift apart.
  *
- * `GOOGLE_FONTS_REVISION` no longer builds a mirror — the named Latin faces it
+ * `GOOGLE_FONTS_REVISION` no longer builds an upstream URL — the named Latin faces it
  * used to point at are committed now — but it is the provenance of those files
  * and is kept so a re-fetch is reproducible. */
 export const GOOGLE_FONTS_REVISION = "7ff85c87f93ea6cca5f41c69f2e4edcb90240f26";
@@ -85,23 +82,17 @@ export const FONT_ORIGIN = new URL("../assets/fonts/script/", import.meta.url)
  *  `assets/fonts/script/`, declared by the host as either `true` (all of them)
  *  or an array of filenames.
  *
- * This exists because asking our own origin for a file we know is not in the
- * repository is a guaranteed 404. The first version of this module did exactly
- * that — primary URL always our origin, fall back to the mirror on failure —
- * and it cost one failed request per mirrored face per session plus a console
- * error, which reddened `emoji-rendering.spec.mjs`'s `consoleErrors` guard the
- * moment it was run against an UNPROVISIONED checkout. That is the state CI and
- * a fresh clone are in, so the regression would have shipped as "works on the
- * machine that happened to have the fonts".
- *
- * So the rule is: our origin is asked first for every face this repository
- * actually has, and for the rest only when the deployment says it has them.
- * Nothing speculates.
+ * Asking our own origin for a file that is not in the repository is a guaranteed
+ * 404, so an optional face is only requested when the deployment says it has it.
+ * Nothing speculates, and nothing falls back to a third party.
  *
  *     <script>window.OPENDOC_PROVISIONED_FONTS = true;</script>
  *
- * before the editor's module graph, on a deployment that has run
- * `tools/provision-script-fonts.mjs`. See `assets/fonts/script/README.md`.
+ * on a deployment that has run `tools/provision-script-fonts.mjs`. See
+ * `assets/fonts/script/README.md`.
+ *
+ * Only `true` or an array counts; any other value (`false`, `"yes"`, `1`) is
+ * treated as "not provisioned".
  */
 function declaredProvisioned(file) {
   const declared = globalThis.OPENDOC_PROVISIONED_FONTS;
@@ -109,40 +100,50 @@ function declaredProvisioned(file) {
   return Array.isArray(declared) && declared.includes(file);
 }
 
-/** The PRIMARY url for a face — the one `main.js` reads to fetch, and to name a
- *  face in a warning.
+/** Whether the editor may request this face from our own origin right now.
  *
- * A committed face: always our own origin. A mirrored one: our origin when the
- * deployment has declared it provisioned, and the pinned upstream otherwise,
- * because that is where the file truthfully is.
+ * A committed face (`local: true`) always may. An optional face may only when the
+ * deployment declared it provisioned. The flag is read EVERY TIME this is called,
+ * never once at module evaluation, so a host that declares it after the module
+ * graph has loaded is honoured from the next open or edit.
  *
- * Exported so a test can exercise both branches without reloading the module.
+ * Takes a manifest face (or a bucket built from one): `isAvailable(face)`.
  */
-export function primaryUrlFor({ file, mirror }) {
-  return mirror === null || mirror === undefined || declaredProvisioned(file)
-    ? new URL(file, FONT_ORIGIN).href
-    : mirror;
+export function isAvailable(face) {
+  return face.local === true || declaredProvisioned(face.file);
 }
 
-// `url` is STORED, not an accessor: every entry below spreads its face into a
-// bucket object, and a spread copies an accessor's value rather than carrying
-// the accessor. So the global is read once, at module evaluation. A host sets it
-// from a classic `<script>`, which always runs before a module graph evaluates,
-// so that ordering is the normal case rather than a constraint.
-const face = (file, bytes, sha256, mirror) =>
+/** The URL for a face: ALWAYS our own origin, whatever the deployment declares
+ *  and whatever extra fields the argument carries (the old `{ file, mirror }`
+ *  shape is still accepted and its `mirror` is ignored). Kept exported so
+ *  existing callers keep working; it now agrees with `localUrlFor`.
+ */
+export function primaryUrlFor({ file }) {
+  return new URL(file, FONT_ORIGIN).href;
+}
+
+// `url` is STORED, not an accessor, and no longer depends on the deployment: it is
+// always this origin. Whether the file may be requested is `isAvailable`, which
+// reads `OPENDOC_PROVISIONED_FONTS` at call time. Declaring it from a classic
+// `<script>` ahead of the module graph is the supported way; a later declaration
+// takes effect from the next open or edit.
+//
+// `upstream` is the third-party address of an optional face (null for a committed
+// one). Only `tools/provision-script-fonts.mjs` reads it; the editor never does.
+const face = (file, bytes, sha256, upstream) =>
   Object.freeze({
     file,
     bytes,
     sha256,
-    local: mirror === null,
-    mirror,
-    url: primaryUrlFor({ file, mirror }),
+    local: upstream === null,
+    upstream,
+    url: primaryUrlFor({ file }),
   });
 
 const local = (file, bytes, sha256) => face(file, bytes, sha256, null);
 
-const mirrored = (file, bytes, sha256, mirror) =>
-  face(file, bytes, sha256, mirror);
+const mirrored = (file, bytes, sha256, upstream) =>
+  face(file, bytes, sha256, upstream);
 
 /** Named Latin/Greek/Cyrillic families provisioned before the first paint.
  *
@@ -150,11 +151,11 @@ const mirrored = (file, bytes, sha256, mirror) =>
  * downloading a separate static file per weight.
  *
  * These are the only faces fetched eagerly, so they are the ones a reader waits
- * on — which is exactly why they are COMMITTED (9.28 MB) rather than mirrored.
- * A mirrored face costs a 404 against our own origin and then a third-party
- * round trip, on every single editor load, for every reader, whatever script
- * their document is in. The CJK faces are only fetched by CJK documents; these
- * are fetched by all of them.
+ * on — which is exactly why they are COMMITTED (9.28 MB) rather than optional.
+ * An optional face is simply absent unless the deployment provisioned it, and
+ * these are needed by every reader on every editor load, whatever script their
+ * document is in. The CJK faces are only requested by CJK documents; these are
+ * requested by all of them.
  *
  * ## What the eager set actually buys, measured 2026-10-06
  *
@@ -523,13 +524,16 @@ export function eagerBytes() {
   return NAMED_WEB_FONT_FACES.reduce((sum, face) => sum + face.bytes, 0);
 }
 
-/** Every URL a face may legitimately be served from → its manifest entry, so a
- *  fetch is verified against what the manifest says about *that* face whichever
- *  origin answered. */
+/** Every URL the editor may fetch a face from → its manifest entry: OUR origin's
+ *  copy only, so a fetch is verified against what the manifest says about
+ *  *that* face. An `upstream` URL is deliberately NOT in here. */
 const BY_URL = new Map();
+/** The third-party URLs only the provisioning tool downloads from. The editor
+ *  never requests one: `fetchFontBytes` refuses them by name. */
+const UPSTREAM_URLS = new Set();
 for (const entry of allManifestFaces()) {
   BY_URL.set(localUrlFor(entry), entry);
-  if (entry.mirror) BY_URL.set(entry.mirror, entry);
+  if (entry.upstream) UPSTREAM_URLS.add(entry.upstream);
 }
 
 /** Which script fallback bucket (if any) covers a Unicode scalar. */
@@ -619,14 +623,14 @@ async function sha256Hex(bytes) {
  * `registerFont`, and a caller that forgets to check a boolean is exactly how
  * that would happen.
  *
- * Where the manifest has no entry for the URL (a host passing its own face
- * through this helper) there is nothing to verify against and the bytes pass.
+ * `fetchFontBytes` only calls this for a URL the manifest knows, so a missing
+ * entry here is a bug and throws rather than letting unchecked bytes pass.
  * Without WebCrypto the digest is computed in JavaScript, so a mirrored face is
  * checked on a plain-HTTP page too, instead of being refused there.
  */
 async function verifyFontBytes(url, bytes) {
   const face = BY_URL.get(url);
-  if (!face) return;
+  if (!face) throw new Error(`${url}: not in the font manifest; cannot verify`);
   if (bytes.length !== face.bytes) {
     throw new Error(
       `${face.file}: expected ${face.bytes} bytes, got ${bytes.length}`,
@@ -640,44 +644,52 @@ async function verifyFontBytes(url, bytes) {
   }
 }
 
-/** Fetches, verifies and memoizes one immutable font asset.
+/** Fetches, verifies and memoizes one immutable font asset, from OUR OWN ORIGIN
+ *  and nowhere else.
  *
- * `url` is the manifest's primary URL. Our own origin is always tried first;
- * for a face that is not committed, a failure there falls back to the pinned
- * upstream mirror, so a deployment that has run the provisioning tool never
- * reaches a third party and one that has not still renders. Both paths are
- * hash-verified before the bytes are returned.
+ * `url` must be one of the manifest's own-origin URLs (`face.url`). Anything
+ * else is refused BEFORE any request is made, and the request is made exactly
+ * once: there is no second candidate and no fallback.
+ *
+ *   - an `upstream` URL (the third-party address only the provisioning tool may
+ *     use) is refused by name;
+ *   - a URL the manifest does not know (another host, another path on our own
+ *     origin, a relative name, a query-string variant) is refused too.
+ *
+ * An OPTIONAL face the deployment has not provisioned (`isAvailable` is false) is
+ * refused too, also before any request. That is a second line of defence behind
+ * the caller's own `isAvailable` check (`editor_fonts.mjs`): no consumer, present
+ * or future, can provoke a 404 by asking for a file we know is not there.
+ *
+ * The order is fixed: recognise the URL, check availability, then the cache, then
+ * the request. A cached entry therefore cannot bypass either check. If the
+ * request fails, or the bytes fail the size/SHA-256 check, the error propagates
+ * and nothing is cached.
  */
 export async function fetchFontBytes(url, cache, fetchImpl = fetch) {
+  const entry = BY_URL.get(url);
+  if (!entry) {
+    throw new Error(
+      UPSTREAM_URLS.has(url)
+        ? `${url}: is a third-party (upstream) URL; the editor never fetches it`
+        : `${url}: not a font URL of this origin's manifest; refusing to fetch it`,
+    );
+  }
+  if (!isAvailable(entry)) {
+    throw new Error(
+      `${entry.file}: optional face not provisioned on this deployment (OPENDOC_PROVISIONED_FONTS); not requesting it`,
+    );
+  }
   const cached = cache.get(url);
   if (cached) return cached;
 
-  const entry = BY_URL.get(url);
-  const candidates = [url];
-  // The other legitimate candidate, if there is one. A mirrored face asked for
-  // on our origin falls back to the mirror; one asked for on the mirror (the
-  // default, when this deployment has not provisioned it) falls back to our
-  // origin, in case it is there after all. Both are hash-verified.
-  if (entry?.mirror) {
-    const other = url === entry.mirror ? localUrlFor(entry) : entry.mirror;
-    if (other !== url) candidates.push(other);
-  }
-
-  let lastError;
-  for (const candidate of candidates) {
-    try {
-      const response = await fetchImpl(candidate);
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      if (bytes.length === 0) throw new Error("empty font response");
-      await verifyFontBytes(candidate, bytes);
-      cache.set(url, bytes);
-      return bytes;
-    } catch (err) {
-      lastError = err;
-    }
-  }
-  throw lastError ?? new Error(`${url}: no candidate succeeded`);
+  const response = await fetchImpl(url);
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (bytes.length === 0) throw new Error("empty font response");
+  await verifyFontBytes(url, bytes);
+  cache.set(url, bytes);
+  return bytes;
 }
 
 export function fetchSharedFontBytes(url, cache) {

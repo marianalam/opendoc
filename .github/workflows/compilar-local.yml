@@ -1,0 +1,322 @@
+
+name: Compilar OpenDoc para uso local
+
+on:
+  push:
+    branches: [integracion-fuentes]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compilar-local-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  pruebas-rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - name: Pruebas del motor
+        run: cargo test --workspace --all-features --locked --no-fail-fast
+
+  compilar:
+    needs: pruebas-rust
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PAQUETE: ${{ github.workspace }}/paquete
+    steps:
+      - name: Descargar el código
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Instalar Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.96.0
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+
+      - name: Instalar wasm-pack
+        uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177
+        with:
+          tool: wasm-pack@0.15.0
+          fallback: none
+
+      - name: Instalar wasm-opt
+        uses: ./.github/actions/install-binaryen
+
+      - name: Instalar Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: webapp/package-lock.json
+
+      - name: Compilar
+        run: ./webapp/build.sh
+
+      - name: Comprobar que existen los dos módulos
+        run: |
+          for f in webapp/pkg/casual_doc_wasm.js \
+                   webapp/pkg/casual_doc_wasm_bg.wasm \
+                   webapp/pkg-pdf/casual_doc_wasm_pdf.js \
+                   webapp/pkg-pdf/casual_doc_wasm_pdf_bg.wasm; do
+            test -s "$f" || { echo "::error::Falta o está vacío: $f"; exit 1; }
+          done
+
+      - name: Dependencias de pruebas
+        run: |
+          npm ci --prefix webapp
+          npx --prefix webapp playwright install --with-deps chromium
+
+      - name: Pruebas de la aplicación web
+        shell: bash
+        run: |
+          set -o pipefail
+          npm run --prefix webapp test:unit 2>&1 | tee "$RUNNER_TEMP/pruebas-web.log"
+
+      - name: Guardar el registro de pruebas
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: registro-pruebas-web
+          path: ${{ runner.temp }}/pruebas-web.log
+          if-no-files-found: ignore
+          retention-days: 5
+
+      - name: Pruebas de navegador de fuentes
+        working-directory: webapp
+        run: npx playwright test tests/e2e/cjk-fonts.spec.mjs tests/e2e/emoji-rendering.spec.mjs
+
+      - name: Descargar y verificar las fuentes grandes
+        run: |
+          node webapp/tools/provision-script-fonts.mjs
+          node webapp/tools/provision-script-fonts.mjs --check
+
+      - name: Armar el paquete
+        run: |
+          mkdir -p "$PAQUETE/webapp"
+          rsync -a \
+            --exclude='/tests/' --exclude='/node_modules/' --exclude='/tools/' \
+            --exclude='/_partials/' --exclude='/test-results/' \
+            --exclude='/playwright-report/' --exclude='/playwright.config.mjs' \
+            --exclude='/package.json' --exclude='/package-lock.json' \
+            --exclude='/build.sh' --exclude='/build-site.py' \
+            --exclude='/stamp-assets.py' --exclude='/serve.py' \
+            --exclude='*.page.html' --exclude='/llms.page.txt' \
+            --exclude='/CNAME' --exclude='.*' \
+            webapp/ "$PAQUETE/webapp/"
+          cp LICENSE NOTICE "$PAQUETE/"
+
+      - name: Comprobar las cuatro fuentes opcionales en el paquete
+        run: |
+          for f in NotoSansCJKsc-Regular.otf \
+                   NotoSansCJKjp-Regular.otf \
+                   NotoSansCJKkr-Regular.otf \
+                   Noto-COLRv1.ttf; do
+            test -s "$PAQUETE/webapp/assets/fonts/script/$f" \
+              || { echo "::error::Falta o está vacío: $f"; exit 1; }
+          done
+
+      - name: Indicar al editor que las fuentes son locales
+        run: |
+          python3 - <<'EOF'
+          import os, pathlib
+          p = pathlib.Path(os.environ["PAQUETE"]) / "webapp" / "editor.html"
+          html = p.read_text(encoding="utf-8")
+          if "OPENDOC_PROVISIONED_FONTS" not in html:
+              marca = '<script src="./src/analytics.js"></script>'
+              assert marca in html, "editor.html cambió: revisar este paso"
+              html = html.replace(marca, '<script>window.OPENDOC_PROVISIONED_FONTS = true;</script>\n    ' + marca)
+              p.write_text(html, encoding="utf-8")
+          assert "window.OPENDOC_PROVISIONED_FONTS = true" in html, "falta la declaración de fuentes locales"
+          EOF
+
+      - name: Añadir el servidor local
+        run: |
+          cat > "$PAQUETE/servidor.mjs" <<'EOF'
+          import { createServer } from "node:http";
+          import { readFile } from "node:fs/promises";
+          import { extname, join, resolve, sep } from "node:path";
+          import { fileURLToPath } from "node:url";
+
+          const raiz = resolve(fileURLToPath(new URL("./webapp/", import.meta.url)));
+          const fuentes = join(raiz, "assets", "fonts") + sep;
+          const puerto = Number(process.env.PUERTO || 8099);
+          const tipos = {
+            ".html": "text/html; charset=utf-8", ".js": "text/javascript",
+            ".mjs": "text/javascript", ".css": "text/css", ".json": "application/json",
+            ".wasm": "application/wasm", ".svg": "image/svg+xml", ".png": "image/png",
+            ".jpg": "image/jpeg", ".webp": "image/webp", ".woff2": "font/woff2",
+            ".ttf": "font/ttf", ".otf": "font/otf", ".txt": "text/plain; charset=utf-8",
+            ".webmanifest": "application/manifest+json",
+          };
+
+          createServer(async (req, res) => {
+            try {
+              let ruta = decodeURIComponent(new URL(req.url, "http://localhost").pathname);
+              if (ruta === "/") ruta = "/editor.html";
+              const archivo = resolve(join(raiz, ruta));
+              if (!archivo.startsWith(raiz + sep)) throw new Error("fuera de la carpeta");
+              const datos = await readFile(archivo);
+              const cabeceras = {
+                "Content-Type": tipos[extname(archivo)] || "application/octet-stream",
+                "Cache-Control": "no-store",
+              };
+              // CORS solo para archivos que están realmente dentro de assets/fonts/
+              if (archivo.startsWith(fuentes)) cabeceras["Access-Control-Allow-Origin"] = "*";
+              res.writeHead(200, cabeceras);
+              res.end(datos);
+            } catch {
+              res.writeHead(404);
+              res.end("No encontrado");
+            }
+          }).listen(puerto, "127.0.0.1", () =>
+            console.log(`Abre http://127.0.0.1:${puerto}/editor.html  (Ctrl+C para cerrar)`));
+          EOF
+
+      - name: Prueba sin conexión sobre el paquete
+        run: |
+          cat > "$RUNNER_TEMP/sin-conexion.cjs" <<'EOF'
+          const { createRequire } = require("node:module");
+          const assert = require("node:assert");
+          const req = createRequire(process.env.GITHUB_WORKSPACE + "/webapp/package.json");
+          const { chromium } = req("@playwright/test");
+          const base = "http://127.0.0.1:8099";
+          const esExterna = (u) => u.startsWith("http") && new URL(u).origin !== base;
+          const esLocal = (u) => u.startsWith("http") && new URL(u).origin === base;
+
+          (async () => {
+            const browser = await chromium.launch();
+            const context = await browser.newContext({ acceptDownloads: true });
+            const externas = [];
+            await context.route((url) => url.protocol.startsWith("http") && url.origin !== base,
+              (route) => { externas.push(route.request().url()); return route.abort(); });
+
+            const errores = [];          // excepciones de la página
+            const fallosHttp = [];       // respuestas locales 4xx/5xx
+            const fallosRed = [];        // solicitudes locales fallidas
+            const erroresConsola = [];
+            const avisos = [];           // se muestran, pero no hacen fallar
+            const pendientes = new Set();
+
+            context.on("request", (r) => { if (esLocal(r.url())) pendientes.add(r); });
+            context.on("response", (r) => {
+              if (esLocal(r.url()) && r.status() >= 400) fallosHttp.push(`${r.status()} ${r.url()}`);
+            });
+            context.on("requestfinished", (r) => { pendientes.delete(r); });
+            context.on("requestfailed", (r) => {
+              pendientes.delete(r);
+              if (!esLocal(r.url())) return; // las externas ya quedan en "externas"
+              fallosRed.push(`${r.failure()?.errorText || "sin detalle"} ${r.url()}`);
+            });
+
+            const page = await context.newPage();
+            page.on("pageerror", (e) => errores.push(e.message));
+            page.on("console", (m) => {
+              const texto = m.text();
+              const url = m.location().url || "";
+              if (m.type() === "error") {
+                if (texto.startsWith("Failed to load resource") && esExterna(url)) return;
+                erroresConsola.push(`${texto} ${url}`);
+              } else if (m.type() === "warning" && /font|fuente|failed to|OTS/i.test(texto)) {
+                avisos.push(`${texto} ${url}`);
+              }
+            });
+
+            const listo = () => page.waitForFunction(() =>
+              document.querySelectorAll(".page-wrap").length > 0 &&
+              document.body.dataset.fontsReady === "true", null, { timeout: 60000 });
+
+            // Espera 1 s seguido sin solicitudes locales pendientes
+            const esperarRed = async (etapa) => {
+              const limite = Date.now() + 60000;
+              let quietoDesde = Date.now();
+              while (Date.now() - quietoDesde < 1000) {
+                if (pendientes.size) quietoDesde = Date.now();
+                assert.ok(Date.now() < limite, `Solicitudes sin terminar (${etapa}): ` +
+                  [...pendientes].map((r) => r.url()).join(", "));
+                await new Promise((r) => setTimeout(r, 100));
+              }
+            };
+
+            const informe = () => console.log(JSON.stringify({
+              externas, errores, fallosHttp, fallosRed, erroresConsola, avisos,
+            }, null, 2));
+
+            try {
+              // 1. Abrir, editar y guardar
+              await page.goto(base + "/editor.html?fixture=rich");
+              await listo();
+              await page.locator(".page-wrap .page").first().click({ position: { x: 60, y: 60 } });
+              await page.keyboard.press("Control+Home");
+              await page.keyboard.type("PRUEBA-OFFLINE ");
+              await page.locator("#a11yDocument").getByText("PRUEBA-OFFLINE").first()
+                .waitFor({ state: "attached" });
+              const espera = page.waitForEvent("download");
+              await page.keyboard.press("Control+s");
+              const guardado = process.env.RUNNER_TEMP + "/guardado.docx";
+              await (await espera).saveAs(guardado);
+
+              // 2. Reabrir lo guardado
+              await esperarRed("antes de navegar");
+              page.on("dialog", (d) => d.accept());
+              await page.goto(base + "/editor.html?blank=1");
+              await page.waitForFunction(() =>
+                document.getElementById("status")?.textContent.startsWith("Ready"), null, { timeout: 60000 });
+              await page.setInputFiles("#file", guardado);
+              await listo();
+              await page.waitForFunction(() =>
+                document.getElementById("a11yDocument").textContent.includes("PRUEBA-OFFLINE"));
+              await esperarRed("al final");
+
+              assert.deepStrictEqual(externas, [], "Intentó conectarse fuera: " + externas.join(", "));
+              assert.deepStrictEqual(errores, [], "Errores en la página: " + errores.join(" | "));
+              assert.deepStrictEqual(fallosHttp, [], "Respuestas HTTP fallidas: " + fallosHttp.join(" | "));
+              assert.deepStrictEqual(fallosRed, [], "Solicitudes fallidas: " + fallosRed.join(" | "));
+              assert.deepStrictEqual(erroresConsola, [], "Errores de consola: " + erroresConsola.join(" | "));
+            } finally {
+              informe();
+            }
+            await browser.close();
+            console.log("Prueba sin conexión superada");
+          })().catch((e) => { console.error(e); process.exit(1); });
+          EOF
+          node "$PAQUETE/servidor.mjs" &
+          servidor=$!
+          trap 'kill $servidor' EXIT
+          curl --retry 10 --retry-connrefused --retry-delay 1 -fsS -o /dev/null http://127.0.0.1:8099/editor.html
+          node "$RUNNER_TEMP/sin-conexion.cjs"
+
+      - name: Crear la lista de archivos
+        run: |
+          cd "$PAQUETE"
+          echo "commit: $GITHUB_SHA" > VERSION.txt
+          find . -type f ! -name MANIFIESTO.txt -print0 | LC_ALL=C sort -z \
+            | xargs -0 sha256sum > MANIFIESTO.txt
+          for f in pkg/casual_doc_wasm_bg.wasm pkg-pdf/casual_doc_wasm_pdf_bg.wasm; do
+            grep -q "./webapp/$f" MANIFIESTO.txt || { echo "::error::$f no está en el paquete"; exit 1; }
+          done
+          { echo "### Paquete"; du -sh .; wc -l < MANIFIESTO.txt; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Subir el paquete
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: opendoc-local-${{ github.sha }}
+          path: paquete/
+          if-no-files-found: error
+          retention-days: 5

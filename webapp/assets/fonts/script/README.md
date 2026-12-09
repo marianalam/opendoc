@@ -40,9 +40,9 @@ The totals are **derived** by `selfHostingBytes()`, not maintained here; the
 table is a reader's summary and the test is the authority.
 
 The named Latin faces are committed because they are fetched *eagerly, on every
-editor load, for every reader, whatever script the document is in*. Mirroring
-them would put a third-party request on the critical path of every single page
-load. The CJK and emoji faces are 51.8 MB together and are only fetched by
+editor load, for every reader, whatever script the document is in*. Making them
+optional would put a provisioning step, or a missing face, on the critical path
+of every single page load. The CJK and emoji faces are 51.8 MB together and are only fetched by
 documents that actually contain those scalars, so they are provisioned instead
 of committed:
 
@@ -53,12 +53,14 @@ node webapp/tools/provision-script-fonts.mjs --check  # verify only
 
 Each is verified against the manifest's SHA-256 before it is written, and the
 four filenames are named individually in the repository `.gitignore` so a
-blanket `git add` cannot commit 51.8 MB that nobody notices in a diff.
+blanket `git add` cannot commit 51.8 MB that nobody notices in a diff. The tool
+is the only code that contacts the third-party `upstream` address the manifest
+records for each of the four; the editor never does.
 
-A deployment that does not run the tool still renders CJK: those four faces are
-fetched from their pinned upstream mirror instead, hash-verified on that path
-too. The trade is a third-party dependency for CJK and colour-emoji documents
-only.
+A deployment that does not run the tool does not get those four faces, and the
+editor does not go and fetch them from anywhere else: the characters they would
+have covered (CJK, colour emoji) may draw as ▯. That is the accepted price of the
+editor never reaching a third party during normal use.
 
 After running the tool, tell the editor so, from a classic `<script>` ahead of
 its module graph:
@@ -74,11 +76,14 @@ or with an explicit list, if only some were provisioned:
 ```
 
 **This declaration is required, and deliberately so.** Without it the four
-mirrored faces are fetched from upstream even if they are sitting in this
-directory. The alternative — always ask our own origin first and fall back on
-failure — looks like the stronger rule and is worse: on an unprovisioned
-deployment it is a guaranteed 404 and a console error for every mirrored face a
-document needs. Nothing here speculates about what the origin holds.
+optional faces are not requested at all, even if they are sitting in this
+directory. The alternative — always ask our own origin and see whether the file
+is there — looks like the stronger rule and is worse: on an unprovisioned
+deployment it is a guaranteed 404 and a console error for every optional face a
+document needs. Nothing here speculates about what the origin holds, and nothing
+falls back to a third party. The declaration is read each time it is needed, not
+once at load, so a host that declares it later is honoured from the next open or
+edit.
 
 ## Licences
 

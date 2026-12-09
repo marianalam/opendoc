@@ -61,7 +61,7 @@ test("the report names every uncovered script, not just the first", () => {
 });
 
 test("uncovered scalars are reported even when no fetch failed", () => {
-  // A deployment with no mirror reachable and nothing provisioned: nothing was
+  // A deployment that has not provisioned the optional faces: nothing was
   // attempted this pass, and the text is still going to paint as ▯. Silence
   // here would be silent data loss (`AGENTS.md`).
   const report = fontLossReport({ uncoveredKeys: ["sc"] });

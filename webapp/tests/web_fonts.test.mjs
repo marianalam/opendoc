@@ -11,6 +11,8 @@ import {
   eagerBytes,
   fallbackKeysFor,
   fetchFontBytes,
+  fetchSharedFontBytes,
+  isAvailable,
   localUrlFor,
   packFontBytes,
   primaryUrlFor,
@@ -56,86 +58,114 @@ test("every COMMITTED document font is served from our own origin, never a third
   }
 });
 
-// The honest half. A face this repository does not contain is NOT asked for on
-// our origin by default, because that request can only 404.
-//
-// The first version of this module did ask, on the reasoning that "our origin
-// first, always" was the stronger property. It is not: on an unprovisioned
-// checkout — which is CI, and every fresh clone — it produced one failed request
-// and one console error per mirrored face. Measured against an unprovisioned
-// tree it reddened `emoji-rendering.spec.mjs`, whose `consoleErrors` guard
-// caught it. "Works on the machine that happens to have the fonts" is exactly
-// the class of bug this lane was sent to remove, so the fix must not add it.
-test("a face this origin does not have is fetched from its mirror, not 404'd against us", () => {
-  assert.equal(
-    globalThis.OPENDOC_PROVISIONED_FONTS,
-    undefined,
-    "this test describes the DEFAULT, so the provisioning flag must be unset",
-  );
-  const mirroredFaces = allManifestFaces().filter((face) => !face.local);
-  assert.equal(mirroredFaces.length, 4);
-  for (const face of mirroredFaces) {
-    assert.equal(
-      face.url,
-      face.mirror,
-      `${face.key} is not committed and this deployment has not declared it provisioned, so asking our own origin for it could only 404`,
-    );
-  }
-});
+// A face this repository does not contain is OPTIONAL. Its `url` is STILL our own
+// origin, never the third-party address, whatever the deployment declares.
+// Whether it may be requested at all is `isAvailable`'s question, below.
+const THIRD_PARTY =
+  /fonts\.(?:googleapis|gstatic)\.com|cdn\.jsdelivr\.net|unpkg\.com|cdnjs\.cloudflare\.com/;
 
-// And the other direction: a deployment that HAS provisioned them says so, and
-// then nothing leaves its own origin. This is what makes the local-first claim
-// reachable rather than aspirational.
-test("a deployment that declares the faces provisioned serves every one of them itself", () => {
+test("every face's url is this origin's copy, whether or not the deployment provisioned it", () => {
   const previous = globalThis.OPENDOC_PROVISIONED_FONTS;
   try {
-    globalThis.OPENDOC_PROVISIONED_FONTS = true;
-    for (const face of allManifestFaces()) {
-      assert.equal(
-        primaryUrlFor(face),
-        localUrlFor(face),
-        `${face.key} still reaches a third party on a fully provisioned deployment`,
-      );
+    for (const declared of [undefined, true, [], ["Noto-COLRv1.ttf"]]) {
+      if (declared === undefined) delete globalThis.OPENDOC_PROVISIONED_FONTS;
+      else globalThis.OPENDOC_PROVISIONED_FONTS = declared;
+      for (const face of allManifestFaces()) {
+        assert.equal(face.url, localUrlFor(face), `${face.key}: url is not our origin's copy`);
+        assert.equal(primaryUrlFor(face), localUrlFor(face), `${face.key}: primaryUrlFor left our origin`);
+        assert.ok(face.url.startsWith(FONT_ORIGIN), `${face.key}: ${face.url} is outside FONT_ORIGIN`);
+        assert.doesNotMatch(face.url, THIRD_PARTY, `${face.key}: url reaches a third-party host`);
+      }
     }
-    // A filename list, not just `true`, so a partial provisioning stays honest.
-    globalThis.OPENDOC_PROVISIONED_FONTS = ["Noto-COLRv1.ttf"];
-    assert.equal(
-      primaryUrlFor(SCRIPT_FALLBACK_FONTS.emoji),
-      localUrlFor(SCRIPT_FALLBACK_FONTS.emoji),
-    );
-    assert.equal(
-      primaryUrlFor(SCRIPT_FALLBACK_FONTS.sc),
-      SCRIPT_FALLBACK_FONTS.sc.mirror,
-      "a face absent from the declared list must not be asked of our origin",
-    );
   } finally {
     if (previous === undefined) delete globalThis.OPENDOC_PROVISIONED_FONTS;
     else globalThis.OPENDOC_PROVISIONED_FONTS = previous;
   }
 });
 
-test("a mirrored face declares a commit-pinned upstream and a committed one declares none", () => {
+test("primaryUrlFor ignores the old `mirror` field", () => {
+  assert.equal(
+    primaryUrlFor({ file: "x.ttf", mirror: "https://cdn.jsdelivr.net/x.ttf" }),
+    new URL("x.ttf", FONT_ORIGIN).href,
+  );
+});
+
+// The honest half: an optional face is skipped, not 404'd and not fetched from
+// upstream, unless the deployment says it has it. The flag is read when
+// `isAvailable` is CALLED, so declaring it after this module was imported works.
+test("isAvailable: committed faces always, optional faces only when declared, read at call time", () => {
+  const previous = globalThis.OPENDOC_PROVISIONED_FONTS;
+  const committed = allManifestFaces().filter((face) => face.local);
+  const optional = allManifestFaces().filter((face) => !face.local);
+  assert.equal(optional.length, 4);
+  const expectOptional = (want, why) => {
+    for (const face of optional) assert.equal(isAvailable(face), want, `${face.key}: ${why}`);
+  };
+  try {
+    delete globalThis.OPENDOC_PROVISIONED_FONTS;
+    for (const face of committed) assert.equal(isAvailable(face), true, `${face.key} is committed`);
+    expectOptional(false, "undeclared must be unavailable (the default)");
+
+    // Declared AFTER the module graph was imported: honoured at once.
+    globalThis.OPENDOC_PROVISIONED_FONTS = true;
+    expectOptional(true, "declared true");
+
+    // A filename list, so a partial provisioning stays honest.
+    globalThis.OPENDOC_PROVISIONED_FONTS = ["Noto-COLRv1.ttf"];
+    assert.equal(isAvailable(SCRIPT_FALLBACK_FONTS.emoji), true);
+    assert.equal(isAvailable(SCRIPT_FALLBACK_FONTS.sc), false, "absent from the declared list");
+    assert.equal(isAvailable(SCRIPT_FALLBACK_FONTS.jp), false);
+    assert.equal(isAvailable(SCRIPT_FALLBACK_FONTS.kr), false);
+    assert.equal(isAvailable(NAMED_WEB_FONT_FACES[0]), true, "a committed face is unaffected");
+
+    globalThis.OPENDOC_PROVISIONED_FONTS = [];
+    expectOptional(false, "empty list");
+
+    // Only `true` or an array counts.
+    for (const junk of [false, "yes", 1, null, {}]) {
+      globalThis.OPENDOC_PROVISIONED_FONTS = junk;
+      expectOptional(false, `${JSON.stringify(junk)} must not count as provisioned`);
+      for (const face of committed) assert.equal(isAvailable(face), true);
+    }
+
+    // And withdrawn again: nothing was remembered.
+    globalThis.OPENDOC_PROVISIONED_FONTS = true;
+    expectOptional(true, "declared true");
+    delete globalThis.OPENDOC_PROVISIONED_FONTS;
+    expectOptional(false, "the earlier declaration was remembered");
+  } finally {
+    if (previous === undefined) delete globalThis.OPENDOC_PROVISIONED_FONTS;
+    else globalThis.OPENDOC_PROVISIONED_FONTS = previous;
+  }
+});
+
+test("an optional face declares a commit-pinned upstream; a committed one declares none", () => {
   for (const face of allManifestFaces()) {
+    assert.equal(
+      face.mirror,
+      undefined,
+      `${face.key} still carries the old \`mirror\` field`,
+    );
     if (face.local) {
       assert.equal(
-        face.mirror,
+        face.upstream,
         null,
-        `${face.key} is committed, so it must not carry a mirror — a committed face \
+        `${face.key} is committed, so it must not carry an upstream — a committed face \
 that silently falls back to a third party is the defect wearing a disguise`,
       );
       continue;
     }
     assert.match(
-      face.mirror,
+      face.upstream,
       /^https:\/\/cdn\.jsdelivr\.net\/gh\/(notofonts|google\/fonts|googlefonts\/noto-emoji)/,
-      `${face.key} is not mirrored from a known upstream`,
+      `${face.key} does not come from a known upstream`,
     );
     assert.match(
-      face.mirror,
+      face.upstream,
       /@[0-9a-f]{40}\//,
-      `${face.key}'s mirror is not pinned to a commit`,
+      `${face.key}'s upstream is not pinned to a commit`,
     );
-    assert.doesNotMatch(face.mirror, /@main|@latest/);
+    assert.doesNotMatch(face.upstream, /@main|@latest/);
   }
 });
 
@@ -208,44 +238,313 @@ test("fetchFontBytes refuses a truncated download before hashing it", async () =
   );
 });
 
-test("a mirrored face is verified on the mirror path too, then falls back to us", async () => {
-  const face = SCRIPT_FALLBACK_FONTS.emoji;
-  const good = new Uint8Array(face.bytes);
-  // Real bytes are not available offline, so stub the digest boundary instead:
-  // assert the *candidate order* and that the mirror's bytes go through the same
-  // verification. They fail here, which is the point — the mirror does not get
-  // to skip the check just because it is the primary.
-  const asked = [];
-  const fakeFetch = async (url) => {
-    asked.push(url);
-    return { ok: true, arrayBuffer: async () => good.buffer };
+// Runs `fn` with `OPENDOC_PROVISIONED_FONTS` set to `declared` (or deleted when
+// `undefined`) and restores the previous value afterwards.
+async function withProvisioned(declared, fn) {
+  const previous = globalThis.OPENDOC_PROVISIONED_FONTS;
+  try {
+    if (declared === undefined) delete globalThis.OPENDOC_PROVISIONED_FONTS;
+    else globalThis.OPENDOC_PROVISIONED_FONTS = declared;
+    await fn();
+  } finally {
+    if (previous === undefined) delete globalThis.OPENDOC_PROVISIONED_FONTS;
+    else globalThis.OPENDOC_PROVISIONED_FONTS = previous;
+  }
+}
+
+// The editor asks our own origin exactly ONCE per face. A failure is an error to
+// report, never a reason to try a third party: there is no second candidate.
+// (Optional faces are requested here only because the test declares them
+// provisioned; the unprovisioned case is covered under "Refusal".)
+test("a face is requested once, from our own origin, and a failure never falls back", () =>
+  withProvisioned(true, async () => {
+    for (const face of allManifestFaces()) {
+      const asked = [];
+      const fakeFetch = async (url) => {
+        asked.push(url);
+        throw new Error("unreachable");
+      };
+      await assert.rejects(
+        () => fetchFontBytes(face.url, new Map(), fakeFetch),
+        /unreachable/,
+      );
+      assert.deepEqual(
+        asked,
+        [face.url],
+        `${face.key}: asked for something other than its own-origin url, exactly once`,
+      );
+    }
+  }));
+
+test("an HTTP error is propagated, asked once, and caches nothing", () =>
+  withProvisioned(true, async () => {
+    const face = SCRIPT_FALLBACK_FONTS.emoji;
+    const asked = [];
+    const cache = new Map();
+    const fakeFetch = async (url) => {
+      asked.push(url);
+      return { ok: false, status: 404 };
+    };
+    await assert.rejects(() => fetchFontBytes(face.url, cache, fakeFetch), /HTTP 404/);
+    assert.deepEqual(asked, [face.url]);
+    assert.equal(cache.size, 0);
+  }));
+
+test("an optional face's bytes are verified exactly like a committed face's", () =>
+  withProvisioned(true, async () => {
+    const face = SCRIPT_FALLBACK_FONTS.emoji;
+    const cache = new Map();
+    const asked = [];
+    // Right length, wrong content: it must fail the hash, not slip through
+    // because the face is optional.
+    const wrong = new Uint8Array(face.bytes).fill(0x41);
+    const fakeFetch = async (url) => {
+      asked.push(url);
+      return { ok: true, arrayBuffer: async () => wrong.buffer };
+    };
+    await assert.rejects(
+      () => fetchFontBytes(face.url, cache, fakeFetch),
+      /SHA-256 mismatch/,
+    );
+    assert.deepEqual(asked, [face.url]);
+    assert.equal(cache.size, 0, "unverified bytes were cached");
+  }));
+
+// ---------------------------------------------------------------------------
+// Refusal. The editor only ever fetches the manifest's own-origin URLs. An
+// `upstream` URL, or any URL the manifest does not know, is refused BEFORE a
+// request is made. Each test below fails the moment `fetchFontBytes` calls
+// either the injected fetch or the real global one.
+// ---------------------------------------------------------------------------
+
+const neverFetch = () => {
+  throw new Error("a request was made, and none should have been");
+};
+
+async function withGlobalFetchTripwire(fn) {
+  const real = globalThis.fetch;
+  let touched = 0;
+  globalThis.fetch = (...args) => {
+    touched += 1;
+    return neverFetch(...args);
   };
+  try {
+    await fn();
+  } finally {
+    globalThis.fetch = real;
+  }
+  assert.equal(touched, 0, "the global fetch was called");
+}
+
+test("fetchFontBytes refuses every upstream URL by name, without a request", async () => {
+  const optional = allManifestFaces().filter((face) => !face.local);
+  assert.equal(optional.length, 4);
+  await withGlobalFetchTripwire(async () => {
+    for (const face of optional) {
+      const cache = new Map();
+      const asked = [];
+      const fakeFetch = async (url) => {
+        asked.push(url);
+        return neverFetch();
+      };
+      await assert.rejects(
+        () => fetchFontBytes(face.upstream, cache, fakeFetch),
+        /third-party \(upstream\)/,
+        `${face.key}: upstream URL was not refused by name`,
+      );
+      // And with the DEFAULT fetch, i.e. the real global one:
+      await assert.rejects(
+        () => fetchFontBytes(face.upstream, cache),
+        /third-party \(upstream\)/,
+      );
+      assert.deepEqual(asked, [], `${face.key}: a request was made for upstream`);
+      assert.equal(cache.size, 0);
+    }
+  });
+});
+
+test("fetchFontBytes refuses a URL the manifest does not know, without a request", async () => {
+  const face = SCRIPT_FALLBACK_FONTS.thai;
+  const unknown = [
+    "https://fonts.invalid/a.ttf",
+    "https://cdn.jsdelivr.net/gh/notofonts/noto-cjk@main/Sans/OTF/Japanese/NotoSansCJKjp-Regular.otf",
+    new URL("not-in-the-manifest.ttf", FONT_ORIGIN).href, // our origin, unknown file
+    `${face.url}?v=2`, // a query-string variant of a real face
+    `${face.url}#x`,
+    face.file, // the bare relative name
+    "",
+    undefined,
+    null,
+  ];
+  await withGlobalFetchTripwire(async () => {
+    for (const url of unknown) {
+      const cache = new Map();
+      const asked = [];
+      const fakeFetch = async (u) => {
+        asked.push(u);
+        return neverFetch();
+      };
+      await assert.rejects(
+        () => fetchFontBytes(url, cache, fakeFetch),
+        /not a font URL of this origin's manifest/,
+        `${String(url)} was not refused`,
+      );
+      assert.deepEqual(asked, [], `${String(url)}: a request was made`);
+      assert.equal(cache.size, 0);
+    }
+  });
+});
+
+test("a cache entry cannot smuggle in a URL the manifest does not know", async () => {
+  const url = "https://fonts.invalid/a.ttf";
+  const cache = new Map([[url, Uint8Array.from([1, 2, 3])]]);
   await assert.rejects(
-    () => fetchFontBytes(face.url, new Map(), fakeFetch),
-    /SHA-256 mismatch/,
-    "the mirror path skipped verification",
-  );
-  assert.deepEqual(
-    asked,
-    [face.mirror, localUrlFor(face)],
-    "an unprovisioned deployment asks the mirror, then tries our origin in case the file is there after all — never the other way round, which would 404 first",
+    () => fetchFontBytes(url, cache, neverFetch),
+    /not a font URL of this origin's manifest/,
   );
 });
 
-test("a committed face does not fall back to anywhere", async () => {
-  const face = SCRIPT_FALLBACK_FONTS.thai;
-  const asked = [];
-  const fakeFetch = async (url) => {
-    asked.push(url);
-    throw new Error("unreachable");
-  };
-  await assert.rejects(() => fetchFontBytes(face.url, new Map(), fakeFetch));
-  assert.deepEqual(
-    asked,
-    [face.url],
-    "a committed face reached for a second candidate; there is nowhere legitimate to go",
-  );
+test("fetchSharedFontBytes refuses an upstream URL and leaves no cache entry behind", async () => {
+  await withGlobalFetchTripwire(async () => {
+    for (const face of allManifestFaces().filter((f) => !f.local)) {
+      const cache = new Map();
+      await assert.rejects(
+        () => fetchSharedFontBytes(face.upstream, cache),
+        /third-party \(upstream\)/,
+      );
+      assert.equal(cache.size, 0, `${face.key}: a rejected entry stayed in the cache`);
+    }
+  });
 });
+
+// ---------------------------------------------------------------------------
+// Availability, the second line of defence. `editor_fonts.mjs` asks
+// `isAvailable` first; `fetchFontBytes` asks it again, so no consumer can make
+// a request for an optional face the deployment does not have (a guaranteed
+// 404). The check comes BEFORE the cache and BEFORE any request.
+// ---------------------------------------------------------------------------
+
+test("fetchFontBytes refuses an unprovisioned optional face before the cache and before any request", () =>
+  withProvisioned(undefined, async () => {
+    const optional = allManifestFaces().filter((face) => !face.local);
+    assert.equal(optional.length, 4);
+    await withGlobalFetchTripwire(async () => {
+      for (const face of optional) {
+        const seeded = Uint8Array.from([1, 2, 3]);
+        // A cache that ALREADY holds this url must not bypass the check either.
+        for (const cache of [new Map(), new Map([[face.url, seeded]])]) {
+          const asked = [];
+          const fakeFetch = async (url) => {
+            asked.push(url);
+            return neverFetch();
+          };
+          await assert.rejects(
+            () => fetchFontBytes(face.url, cache, fakeFetch),
+            /optional face not provisioned/,
+            `${face.key}: an unprovisioned optional face was not refused`,
+          );
+          // And with the DEFAULT fetch, i.e. the real global one:
+          await assert.rejects(
+            () => fetchFontBytes(face.url, cache),
+            /optional face not provisioned/,
+          );
+          assert.deepEqual(asked, [], `${face.key}: a request was made`);
+          assert.equal(cache.get(face.url), cache.size ? seeded : undefined);
+        }
+      }
+    });
+  }));
+
+test("a partial declaration opens only the faces it names", () =>
+  withProvisioned([SCRIPT_FALLBACK_FONTS.emoji.file], async () => {
+    for (const key of ["jp", "kr", "sc"]) {
+      const asked = [];
+      const fakeFetch = async (url) => {
+        asked.push(url);
+        return neverFetch();
+      };
+      await assert.rejects(
+        () => fetchFontBytes(SCRIPT_FALLBACK_FONTS[key].url, new Map(), fakeFetch),
+        /optional face not provisioned/,
+        `${key} is absent from the declared list`,
+      );
+      assert.deepEqual(asked, [], `${key}: a request was made`);
+    }
+    // The declared one gets past the gate: the request IS made (once, to our
+    // origin) and then the wrong bytes fail the hash, proving the gate opened.
+    const face = SCRIPT_FALLBACK_FONTS.emoji;
+    const asked = [];
+    const wrong = new Uint8Array(face.bytes).fill(0x41);
+    const fakeFetch = async (url) => {
+      asked.push(url);
+      return { ok: true, arrayBuffer: async () => wrong.buffer };
+    };
+    await assert.rejects(
+      () => fetchFontBytes(face.url, new Map(), fakeFetch),
+      /SHA-256 mismatch/,
+    );
+    assert.deepEqual(asked, [face.url]);
+  }));
+
+test("fetchFontBytes reads availability at call time, so a later declaration is honoured and a withdrawn one is not", async () => {
+  const face = SCRIPT_FALLBACK_FONTS.sc;
+  const attempt = async (cache = new Map()) => {
+    const asked = [];
+    const wrong = new Uint8Array(face.bytes).fill(0x41);
+    const fakeFetch = async (url) => {
+      asked.push(url);
+      return { ok: true, arrayBuffer: async () => wrong.buffer };
+    };
+    const outcome = await fetchFontBytes(face.url, cache, fakeFetch).then(
+      () => "accepted",
+      (error) => error.message,
+    );
+    return { asked, outcome };
+  };
+  await withProvisioned(undefined, async () => {
+    const before = await attempt();
+    assert.match(before.outcome, /optional face not provisioned/);
+    assert.deepEqual(before.asked, []);
+
+    globalThis.OPENDOC_PROVISIONED_FONTS = true; // declared AFTER import
+    const during = await attempt();
+    assert.match(during.outcome, /SHA-256 mismatch/, "the declaration was not honoured");
+    assert.deepEqual(during.asked, [face.url]);
+
+    delete globalThis.OPENDOC_PROVISIONED_FONTS; // withdrawn again
+    // Even a warm cache must not serve it once the declaration is gone.
+    const after = await attempt(new Map([[face.url, Uint8Array.from([9])]]));
+    assert.match(after.outcome, /optional face not provisioned/, "the earlier declaration was remembered");
+    assert.deepEqual(after.asked, []);
+  });
+});
+
+test("committed faces are requested whatever the deployment declares", () =>
+  withProvisioned(undefined, async () => {
+    for (const face of allManifestFaces().filter((f) => f.local)) {
+      const asked = [];
+      const fakeFetch = async (url) => {
+        asked.push(url);
+        return { ok: false, status: 500 };
+      };
+      await assert.rejects(() => fetchFontBytes(face.url, new Map(), fakeFetch), /HTTP 500/);
+      assert.deepEqual(asked, [face.url], `${face.key}: a committed face was refused`);
+    }
+  }));
+
+test("fetchSharedFontBytes refuses an unprovisioned optional face and leaves no cache entry behind", () =>
+  withProvisioned(undefined, () =>
+    withGlobalFetchTripwire(async () => {
+      for (const face of allManifestFaces().filter((f) => !f.local)) {
+        const cache = new Map();
+        await assert.rejects(
+          () => fetchSharedFontBytes(face.url, cache),
+          /optional face not provisioned/,
+        );
+        assert.equal(cache.size, 0, `${face.key}: a rejected entry stayed in the cache`);
+      }
+    }),
+  ));
 
 // ---------------------------------------------------------------------------
 // Repository hygiene: the mirrored faces are 51.8 MB and must not be committable
@@ -494,32 +793,33 @@ test("every script fallback bucket declares the scripts it covers", () => {
   }
 });
 
-test("font fetches are cached and blobs pack without loss", async () => {
+test("verified bytes are accepted once, then served from the cache", async () => {
+  // A COMMITTED face with its REAL bytes read from disk, so the size and SHA-256
+  // check is the genuine one and not stubbed. The request goes to our own origin
+  // exactly once; the second call is a cache hit.
+  const face = SCRIPT_FALLBACK_FONTS.thai;
+  const real = await readFile(
+    new URL(`webapp/assets/fonts/script/${face.file}`, REPO),
+  );
   const cache = new Map();
-  let calls = 0;
-  const fakeFetch = async () => {
-    calls += 1;
+  const asked = [];
+  const fakeFetch = async (url) => {
+    asked.push(url);
     return {
       ok: true,
-      arrayBuffer: async () => Uint8Array.from([1, 2, 3]).buffer,
+      arrayBuffer: async () =>
+        real.buffer.slice(real.byteOffset, real.byteOffset + real.byteLength),
     };
   };
-  // A URL the manifest knows nothing about: there is nothing to verify against,
-  // so a host passing its own face through this helper is not blocked.
-  const first = await fetchFontBytes(
-    "https://fonts.invalid/a.ttf",
-    cache,
-    fakeFetch,
-  );
-  const second = await fetchFontBytes(
-    "https://fonts.invalid/a.ttf",
-    cache,
-    fakeFetch,
-  );
-  assert.equal(calls, 1);
+  const first = await fetchFontBytes(face.url, cache, fakeFetch);
+  const second = await fetchFontBytes(face.url, cache, fakeFetch);
+  assert.deepEqual(asked, [face.url]);
   assert.equal(first, second);
+  assert.equal(sha256(first), face.sha256);
+});
 
-  const packed = packFontBytes([first, Uint8Array.from([4, 5])]);
+test("blobs pack without loss", () => {
+  const packed = packFontBytes([Uint8Array.from([1, 2, 3]), Uint8Array.from([4, 5])]);
   assert.deepEqual(packed.lengths, [3, 2]);
   assert.deepEqual([...packed.bytes], [1, 2, 3, 4, 5]);
 });

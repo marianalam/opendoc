@@ -211,9 +211,11 @@ Noto Sans CJK SC (19-codepoint test subset)
 Four faces are too large to commit -- the three Noto Sans CJK region faces
 (~16.4 MB each) and the COLRv1 Noto Color Emoji face (4.99 MB), 51.8 MB
 together. `webapp/src/web_fonts.mjs` serves them from this origin when a
-deployment has provisioned them with `webapp/tools/provision-script-fonts.mjs`,
-and otherwise falls back to a commit-pinned upstream mirror. Either way the
-bytes are verified against a SHA-256 in the manifest before they are used.
+deployment has provisioned them with `webapp/tools/provision-script-fonts.mjs`
+and declared them with `OPENDOC_PROVISIONED_FONTS`; otherwise the editor does not
+request them. That tool is the only code that fetches them, from a commit-pinned
+upstream address, and the editor never contacts that address. The bytes are
+verified against a SHA-256 in the manifest before they are written or used.
 
 Because they are not committed, they carry no attribution above: they are
 distributed by their own publishers, under the SIL Open Font License 1.1, and
